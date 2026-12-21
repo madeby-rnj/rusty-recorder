@@ -1,5 +1,7 @@
 # Rusty Recorder
 
+[Visit the website and download Rusty Recorder](https://rusty-recorder.vercel.app/)
+
 ![Rusty Recorder: Record, Edit, Export](docs/workflow.svg)
 
 **A local Windows screen recorder and editor.** Capture a window or one display, edit the take, and save it when you are ready. No account, cloud upload, or analytics.
