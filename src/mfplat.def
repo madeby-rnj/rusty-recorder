@@ -1,0 +1,7 @@
+LIBRARY mfplat.dll
+EXPORTS
+MFStartup
+MFShutdown
+MFCreateMediaType
+MFCreateMemoryBuffer
+MFCreateSample

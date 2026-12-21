@@ -1,0 +1,7 @@
+.build/
+dist/
+.release-stage/
+*.mp4
+*.wav
+*.tmp
+.env*
