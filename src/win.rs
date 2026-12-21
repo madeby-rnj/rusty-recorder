@@ -48,6 +48,8 @@ extern "system" {
     ) -> Handle;
     fn DefWindowProcW(h: Handle, id: u32, w: usize, l: isize) -> isize;
     fn SetCursor(cursor: Handle) -> Handle;
+    fn SetWindowDisplayAffinity(h: Handle, affinity: u32) -> i32;
+    fn GetWindowDisplayAffinity(h: Handle, affinity: *mut u32) -> i32;
     fn DrawIconEx(
         dc: Handle,
         x: i32,
@@ -121,6 +123,18 @@ extern "system" {
     ) -> Handle;
     fn GdiFlush() -> i32;
 }
+// Only the recorder's own top-level control windows are marked. Never apply this
+// to the captured source or to the main editor window.
+const EXCLUDE_FROM_CAPTURE: u32 = 0x11;
+
+unsafe fn exclude_control_window(h: Handle) -> bool {
+    let mut applied = 0;
+    h != 0
+        && SetWindowDisplayAffinity(h, EXCLUDE_FROM_CAPTURE) != 0
+        && GetWindowDisplayAffinity(h, &mut applied) != 0
+        && applied == EXCLUDE_FROM_CAPTURE
+}
+
 pub fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
@@ -814,6 +828,12 @@ impl Bar {
         if self.root == 0 && !self.create(h) {
             return false;
         }
+        // Apply and verify before displaying the countdown or opening a capture
+        // session. Older Windows may silently substitute an opaque black region.
+        if active && !exclude_control_window(self.root) {
+            self.close();
+            return false;
+        }
         self.set_state(source, active);
         ShowWindow(self.root, if active { 4 } else { 5 });
         if !active {
@@ -1264,7 +1284,12 @@ impl Bar {
             0,
         );
         if self.tip != 0 {
-            ShowWindow(self.tip, 8);
+            if exclude_control_window(self.tip) {
+                ShowWindow(self.tip, 8);
+            } else {
+                DestroyWindow(self.tip);
+                self.tip = 0;
+            }
         }
     }
 }

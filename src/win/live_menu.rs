@@ -44,8 +44,12 @@ impl Bar {
                 0,
             );
             if h != 0 {
-                ShowWindow(h, 8);
-                self.notice = Some((h, Instant::now()));
+                if exclude_control_window(h) {
+                    ShowWindow(h, 8);
+                    self.notice = Some((h, Instant::now()));
+                } else {
+                    DestroyWindow(h);
+                }
             }
         }
     }
@@ -128,6 +132,11 @@ impl Bar {
             0,
         );
         if h == 0 {
+            self.audio_error(i);
+            return;
+        }
+        if !exclude_control_window(h) {
+            DestroyWindow(h);
             self.audio_error(i);
             return;
         }

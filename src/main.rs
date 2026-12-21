@@ -230,7 +230,7 @@ impl App {
     }
     unsafe fn start_recording(&mut self, h: Handle) {
         if !self.bar.show(h, self.sources.get(self.source), true) {
-            self.status = "Unable to show Stop. Recording did not start.".into();
+            self.status = "Unable to keep recording controls out of the capture. Recording did not start.".into();
             return;
         }
         let source = &self.sources[self.source];
@@ -495,7 +495,7 @@ impl App {
                     return;
                 }
                 if !self.bar.show(h,self.sources.get(self.source),true) {
-                    self.status = "Unable to show the recording countdown.".into();
+                    self.status = "Unable to keep recording controls out of the capture. Recording did not start.".into();
                     return;
                 }
                 self.bar.countdown_label(3);

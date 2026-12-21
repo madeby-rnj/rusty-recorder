@@ -1,5 +1,5 @@
 use super::*;
-pub const VERSION: &str = "0.7.13";
+pub const VERSION: &str = "0.7.14";
 pub const OFFICIAL: Option<&str> = None;
 const OFFLINE: &str = "Check failed. Try again later.";
 type Reply = Result<String, &'static str>;

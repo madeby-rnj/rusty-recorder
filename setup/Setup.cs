@@ -6,7 +6,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Windows.Forms;
 using Microsoft.Win32;
-[assembly:AssemblyVersion("0.7.13.0")]
+[assembly:AssemblyVersion("0.7.14.0")]
 [assembly:AssemblyProduct("Rusty Recorder")]
 public interface IRegistration {
     Dictionary<string,object> Read();

@@ -1,7 +1,7 @@
 $ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
-$app='dist/test-0.7.13/RustyRecorder.exe'
-$out='dist/rc-0.7.13'
+$app='dist/test-0.7.14/RustyRecorder.exe'
+$out='dist/rc-0.7.14'
 if(!(Test-Path $app)){throw 'Build the recorder first.'}
 if(Test-Path "$out/Setup.exe"){throw 'Existing candidate retained. Choose another output directory.'}
 $stage=Join-Path $PSScriptRoot ('.build/package-'+[guid]::NewGuid().ToString('N'))

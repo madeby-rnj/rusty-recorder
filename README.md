@@ -15,6 +15,8 @@
 
 ## Audio and privacy
 
+- The floating controls, hover labels, and live audio picker stay out of Window and Full Screen recordings. If Windows cannot exclude the floating bar, a new take does not start.
+
 - System Audio and Microphone start Off. Toggle them independently while recording. System Audio can capture other apps playing through the selected Windows output.
 - Display mode captures your selected monitor, including visible apps. Use Window mode to limit capture to a window, and keep private content off-screen.
 - Uninstall through **Settings → Apps → Installed apps**. Recordings, exports, and preferences are kept.
