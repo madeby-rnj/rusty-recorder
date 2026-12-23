@@ -32,7 +32,7 @@ impl Drop for Com {
         }
     }
 }
-type Formats = RefCell<HashMap<(i32, bool, bool), Com>>;
+type Formats = RefCell<HashMap<(i32, bool, bool, bool, &'static str), Com>>;
 pub struct Canvas {
     factory: Com,
     rt: Com,
@@ -100,10 +100,38 @@ impl Canvas {
         call!(self.rt,34,(),u32=>2);
         true
     }
+    pub unsafe fn begin_strip(&self, dc: Handle, r: Rect) -> bool {
+        if call!(self.rt,57,i32,Handle=>dc,*const Rect=>&r) < 0 {
+            return false;
+        }
+        call!(self.rt, 48, ());
+        true
+    }
+    pub unsafe fn shift(&self, x: i32, y: i32) {
+        call!(self.rt,30,(),*const f32=>[1.,0.,0.,1.,x as f32*self.sx,y as f32*self.sy].as_ptr());
+    }
+    pub unsafe fn clip_panel(&self, r: Rect) {
+        call!(self.rt,45,(),*const f32=>self.rect(r).as_ptr(),u32=>1);
+    }
+    pub unsafe fn unclip(&self) {
+        call!(self.rt, 46, ());
+    }
+    pub unsafe fn cover(&self, r: Rect, pixels: &[u32], w: i32, h: i32) {
+        let scale =
+            ((r.2 - r.0) as f32 * self.sx / w as f32).max((r.3 - r.1) as f32 * self.sy / h as f32);
+        let width = (scale * w as f32 / self.sx).ceil() as i32;
+        let height = (scale * h as f32 / self.sy).ceil() as i32;
+        let x = (r.0 + r.2 - width) / 2;
+        let y = (r.1 + r.3 - height) / 2;
+        self.clip_panel(r);
+        self.bitmap(Rect(x, y, x + width, y + height), pixels, w, h, 0);
+        self.unclip();
+    }
     pub unsafe fn end(&self) -> bool {
         call!(self.rt,49,i32,P=>NULL,P=>NULL) >= 0
     }
     unsafe fn color(&self, c: u32) -> P {
+        let c = locale::color(c);
         let a = [
             ((c >> 16) & 255) as f32 / 255.,
             ((c >> 8) & 255) as f32 / 255.,
@@ -156,6 +184,12 @@ impl Canvas {
             call!(self.rt,20,(),*const f32=>e.as_ptr(),P=>self.color(c),f32=>weight*self.unit,P=>NULL);
         }
     }
+    pub unsafe fn dim(&self, r: Rect) {
+        if r.2 > r.0 && r.3 > r.1 {
+            call!(self.brush,8,(),*const f32=>[0.01,0.02,0.035,0.66].as_ptr());
+            call!(self.rt,17,(),*const f32=>self.rect(r).as_ptr(),P=>self.brush.0);
+        }
+    }
     pub unsafe fn box_at(&self, r: Rect, c: u32, k: i32) {
         let [x, y, a, b] = self.rect(r);
         if k == 0 {
@@ -165,20 +199,35 @@ impl Canvas {
         let radius = (k as f32 * self.unit).min((a - x).min(b - y) * 0.5);
         call!(self.rt,19,(),*const f32=>[x,y,a,b,radius,radius].as_ptr(),P=>self.color(c));
     }
+    pub unsafe fn font_sample(&self, r: Rect, name: &str, ink: u32) {
+        let mut p = NULL;
+        let size = (17. * self.unit).max(11.);
+        if call!(self.fonts,15,i32,*const u16=>wide(name).as_ptr(),P=>NULL,u32=>400,u32=>0,u32=>5,f32=>size,*const u16=>wide("en-US").as_ptr(),*mut P=>&mut p)
+            < 0
+        {
+            return;
+        }
+        let fmt = Com(p);
+        call!(fmt,4,i32,u32=>2);
+        call!(fmt,5,i32,u32=>1);
+        call!(self.rt,27,(),*const u16=>wide("Aa").as_ptr(),u32=>2,P=>fmt.0,*const f32=>self.rect(r).as_ptr(),P=>self.color(ink),u32=>2,u32=>0);
+    }
     pub unsafe fn text(&self, r: Rect, t: &str, size: i32, c: u32, center: bool) {
         if t.is_empty() {
             return;
         }
         let icon = t.starts_with('@');
         let mut formats = self.formats.borrow_mut();
-        let key = (size, icon, center);
+        let rtl = locale::rtl(locale::tr(t));
+        let face = if icon {
+            "Segoe Fluent Icons"
+        } else {
+            locale::font()
+        };
+        let key = (size, icon, center, rtl, face);
         if !formats.contains_key(&key) {
             let mut p = NULL;
-            let family = wide(if icon {
-                "Segoe Fluent Icons"
-            } else {
-                "Segoe UI Variable Text"
-            });
+            let family = wide(face);
             let weight = if icon {
                 400
             } else if size >= 15 {
@@ -193,11 +242,15 @@ impl Canvas {
                 return;
             }
             let f = Com(p);
+            if rtl {
+                call!(f,6,i32,u32=>1);
+            }
             call!(f,3,i32,u32=>if center{2}else{0});
             call!(f,4,i32,u32=>2);
             call!(f,5,i32,u32=>1);
             formats.insert(key, f);
         }
+        let t = locale::tr(t);
         let s = wide(t.trim_start_matches('@'));
         call!(self.rt,27,(),*const u16=>s.as_ptr(),u32=>(s.len()-1)as u32,P=>formats[&key].0,*const f32=>self.rect(r).as_ptr(),P=>self.color(c),u32=>2,u32=>0);
     }
@@ -218,12 +271,26 @@ impl Canvas {
             call!(self.rt,26,(),P=>bm.0,*const f32=>[x,y,a,b].as_ptr(),f32=>1.,u32=>1,P=>NULL);
             return;
         }
-        let tr = [1., (a - x) / w as f32, 0., 0., (b - y) / h as f32, x, y];
+        let (u, v) = ((a - x) / w as f32, (b - y) / h as f32);
+        let scale = u.max(v);
+        let tr = if k < 0 {
+            [
+                1.,
+                scale,
+                0.,
+                0.,
+                scale,
+                (x + a - w as f32 * scale) * 0.5,
+                (y + b - h as f32 * scale) * 0.5,
+            ]
+        } else {
+            [1., u, 0., 0., v, x, y]
+        };
         if call!(self.rt,7,i32,P=>bm.0,P=>NULL,*const f32=>tr.as_ptr(),*mut P=>&mut p) < 0 {
             return;
         }
         let brush = Com(p);
-        let radius = k as f32 * self.unit;
+        let radius = k.abs() as f32 * self.unit;
         call!(self.rt,19,(),*const f32=>[x,y,a,b,radius,radius].as_ptr(),P=>brush.0);
     }
 }

@@ -1,11 +1,9 @@
 use super::*;
-use std::{
-    fs::{File, OpenOptions},
-    io,
-    os::windows::fs::{FileExt, OpenOptionsExt},
-    sync::Mutex,
-    thread,
-};
+use std::{fs::File, io, os::windows::fs::FileExt, sync::Mutex, thread};
+#[cfg(test)]
+use std::{fs::OpenOptions, os::windows::fs::OpenOptionsExt};
+mod ducking;
+pub use ducking::Ducking;
 mod preview;
 mod wasapi;
 pub use preview::Playback;
@@ -20,55 +18,173 @@ pub struct Endpoint {
 pub use wasapi::devices;
 #[derive(Clone, Default)]
 pub struct Tracks {
+    pub ducking: Ducking,
+    pub lanes: Lanes,
     files: [Option<Arc<File>>; 2],
-    pub exclude: [bool; 2],
+    peaks: [Arc<Mutex<Vec<u16>>>; 2],
 }
 impl Tracks {
-    pub fn finish_tracks(&mut self) {
-        for track in &mut self.files {
-            if track
-                .as_ref()
-                .is_some_and(|file| file.metadata().is_ok_and(|m| m.len() == 0))
-            {
-                *track = None;
+    pub fn reopen(dir: &std::path::Path, len: usize) -> io::Result<Self> {
+        let mut tracks = Self::default();
+        for (i, name) in storage::PCM.iter().enumerate() {
+            let path = dir.join(name);
+            if path.try_exists()? {
+                use std::io::Read;
+                let mut file = File::open(path)?;
+                let mut peaks = Vec::new();
+                let mut buffer = vec![0; TICK * 4 * 64];
+                let mut remaining = file.metadata()?.len().min((len * TICK * 4) as u64) as usize;
+                while remaining > 0 {
+                    let n = remaining.min(buffer.len());
+                    file.read_exact(&mut buffer[..n])?;
+                    peaks.extend(buffer[..n].chunks(TICK * 4).map(|tick| {
+                        tick.chunks_exact(2)
+                            .map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs())
+                            .max()
+                            .unwrap_or(0)
+                    }));
+                    remaining -= n;
+                }
+                tracks.peaks[i] = Arc::new(Mutex::new(peaks));
+                tracks.files[i] = Some(Arc::new(file));
             }
         }
+        tracks.finish_tracks(len);
+        Ok(tracks)
     }
-    pub fn present(&self, i: usize) -> bool {
-        self.files[i].is_some()
-    }
-    pub fn enabled(&self, i: usize) -> bool {
-        self.present(i) && !self.exclude[i]
-    }
-    pub fn audible(&self) -> bool {
-        self.enabled(0) || self.enabled(1)
-    }
-    pub fn mix(&self, first: usize, count: usize) -> io::Result<Vec<i16>> {
-        let mut mixed = vec![0i16; count * 2];
-        let gain = if self.enabled(0) && self.enabled(1) {
-            2
-        } else {
-            1
-        };
-        for i in 0..2 {
-            if !self.enabled(i) {
+    pub fn finish_tracks(&mut self, len: usize) {
+        for channel in 0..2 {
+            let Some(file) = self.files[channel].take() else {
+                continue;
+            };
+            if len == 0 || file.metadata().is_ok_and(|m| m.len() == 0) {
                 continue;
             }
-            let f = self.files[i].as_ref().unwrap();
-            let mut bytes = vec![0; count * 4];
-            let mut offset = 0;
-            while offset < bytes.len() {
-                let n = f.seek_read(&mut bytes[offset..], (first * 4 + offset) as u64)?;
-                if n == 0 {
-                    break;
-                }
-                offset += n;
+            let mut peaks = std::mem::take(&mut *self.peaks[channel].lock().unwrap());
+            peaks.resize(len, 0);
+            let sound = Arc::new(Sound {
+                file,
+                name: NAMES[channel].into(),
+                peaks,
+            });
+            let mut p = Piece::new(0, len, Some(sound));
+            p.row = self.lanes.music.len();
+            p.family = 1;
+            p.channel = Some(channel);
+            p.linked = true;
+
+            self.lanes.music.push(p);
+        }
+    }
+    #[cfg(test)]
+    pub fn channel_row(&self, i: usize) -> Option<usize> {
+        self.lanes
+            .music
+            .iter()
+            .find(|p| p.channel == Some(i))
+            .map(|p| p.row)
+    }
+    fn active(&self, p: &Piece) -> bool {
+        let row = self.lanes.row_state(p.row);
+        p.sound.is_some()
+            && !p.muted
+            && !row.muted
+            && (p.fx.animated(effects::LEVEL) || p.effect(effects::LEVEL, p.start) > 0)
+            && row.gain != 0
+    }
+    pub fn audible(&self) -> bool {
+        self.lanes.music.iter().any(|p| self.active(p))
+    }
+    fn accumulate(
+        &self,
+        first: usize,
+        count: usize,
+        mic_only: bool,
+        duck: Option<&ducking::Envelope>,
+    ) -> io::Result<(Vec<i64>, Vec<usize>)> {
+        let mut mixed = vec![0i64; count * 2];
+        let mut voices = vec![0usize; count];
+        for p in self
+            .lanes
+            .music
+            .iter()
+            .filter(|p| p.end * TICK > first && p.start * TICK < first + count)
+        {
+            if (mic_only && p.channel != Some(1)) || !self.active(p) {
+                continue;
             }
-            for (out, b) in mixed.iter_mut().zip(bytes.chunks_exact(2)) {
-                *out += i16::from_le_bytes([b[0], b[1]]) / gain;
+            let Some(s) = &p.sound else { continue };
+            let start = first.max(p.start * TICK);
+            let end = (first + count).min(p.end * TICK);
+            let mut bytes = vec![0; (end - start) * 4];
+            let base = (p.offset * TICK + start - p.start * TICK) * 4;
+            let mut n = 0;
+            while n < bytes.len() {
+                let read = s.file.seek_read(&mut bytes[n..], (base + n) as u64)?;
+                if read == 0 {
+                    if p.channel.is_some() {
+                        break;
+                    }
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+                n += read;
+            }
+            let track_gain = self.lanes.row_state(p.row).gain as f64 / 100.;
+            let mut i = 0;
+            while i < end - start {
+                let source = base / 4 + i;
+                let tick = source / TICK;
+                let sub = source % TICK;
+                let n = (TICK - sub).min(end - start - i);
+                let level = p.fx.value(effects::LEVEL, tick);
+                let dl = (p.fx.value(effects::LEVEL, tick + 1) - level) / TICK as f64;
+                let pan = p.fx.value(effects::PAN, tick);
+                let dp = (p.fx.value(effects::PAN, tick + 1) - pan) / TICK as f64;
+                for j in 0..n {
+                    let frac = (sub + j) as f64;
+                    let gain = track_gain * (level + dl * frac) / 100.;
+                    let balance = (pan + dp * frac) / 100.;
+                    let frame = start - first + i + j;
+                    let gain = if p.channel == Some(0) {
+                        gain * duck.map_or(1., |d| d.gain(first + frame))
+                    } else {
+                        gain
+                    };
+                    voices[frame] += 1;
+                    for c in 0..2 {
+                        let b = (i + j) * 4 + c * 2;
+                        let v = i16::from_le_bytes([bytes[b], bytes[b + 1]]);
+                        let channel = if c == 0 {
+                            1. - balance.max(0.)
+                        } else {
+                            1. + balance.min(0.)
+                        };
+                        mixed[frame * 2 + c] += (v as f64 * gain * channel).round() as i64;
+                    }
+                }
+                i += n;
             }
         }
-        Ok(mixed)
+        Ok((mixed, voices))
+    }
+    pub fn mix(&self, first: usize, count: usize) -> io::Result<Vec<i16>> {
+        let envelope = ducking::Envelope::new(self, first, count)?;
+        let (mixed, voices) = self.accumulate(first, count, false, envelope.as_ref())?;
+        let mut out = Vec::with_capacity(mixed.len());
+        for (pair, n) in mixed.chunks_exact(2).zip(voices) {
+            let peak = pair[0].abs().max(pair[1].abs());
+            let excess = peak - 24576;
+            if n > 1 && excess > 0 {
+                let limited = 24576 + excess * 8191 / (excess + 8191);
+                out.extend(pair.iter().map(|v| (v * limited / peak) as i16));
+            } else {
+                out.extend(
+                    pair.iter()
+                        .map(|&v| v.clamp(i16::MIN as i64, i16::MAX as i64) as i16),
+                );
+            }
+        }
+        Ok(out)
     }
 }
 #[derive(Default)]
@@ -87,6 +203,7 @@ impl Gate {
     }
 }
 struct Sink {
+    peaks: Arc<Mutex<Vec<u16>>>,
     file: Arc<File>,
     gate: Arc<Mutex<Gate>>,
     epoch: u64,
@@ -154,6 +271,14 @@ impl Sink {
             }
             written += n;
         }
+        let mut peaks = self.peaks.lock().unwrap();
+        if peaks.len() < last.div_ceil(TICK) {
+            peaks.resize(last.div_ceil(TICK), 0);
+        }
+        for (i, b) in bytes.chunks_exact(2).enumerate() {
+            let peak = &mut peaks[(first + i / 2) / TICK];
+            *peak = (*peak).max(i16::from_le_bytes([b[0], b[1]]).unsigned_abs());
+        }
         self.end = last;
         Ok(())
     }
@@ -191,7 +316,7 @@ impl Session {
         &mut self,
         i: usize,
         endpoint: Endpoint,
-        folder: &std::path::Path,
+        folder: &storage::Scratch,
         tracks: &mut Tracks,
     ) -> Result<(), String> {
         let name = NAMES[i];
@@ -201,20 +326,17 @@ impl Session {
         let file = match &tracks.files[i] {
             Some(file) => file.clone(),
             None => Arc::new(
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create_new(true)
-                    .share_mode(0)
-                    .custom_flags(0x04000000)
-                    .open(folder.join(format!(".audio-{i}-{}.tmp", storage::stamp())))
+                folder
+                    .part(storage::PCM[i])
                     .map_err(|e| format!("{name} storage error. {e}"))?,
             ),
         };
+        tracks.files[i] = Some(file.clone());
         let gate = Arc::new(Mutex::new(Gate::default()));
         let enabled = now();
         let mut sink = Sink {
-            file: file.clone(),
+            peaks: tracks.peaks[i].clone(),
+            file,
             gate: gate.clone(),
             epoch: self.epoch,
             end: ((enabled.saturating_sub(self.epoch) as u128 * RATE as u128).div_ceil(10_000_000))
@@ -229,7 +351,6 @@ impl Session {
             })
             .map_err(|e| format!("{name} could not start. {e}"))?;
         self.workers[i] = Some(Worker { gate, thread });
-        tracks.files[i] = Some(file);
         Ok(())
     }
     pub fn toggle(&self, i: usize) -> Option<bool> {
@@ -286,7 +407,7 @@ mod tests {
                     id: wide("RustyRecorder-NoSuchEndpoint"),
                     name: "Unavailable".into(),
                 },
-                &root,
+                &storage::Scratch::create(&root, Preset::Hd30).unwrap(),
                 &mut tracks,
             )
             .unwrap();
@@ -300,7 +421,7 @@ mod tests {
             .unwrap_err()
             .contains("Microphone unavailable"));
         assert!(!session.ended(1));
-        tracks.finish_tracks();
+        tracks.finish_tracks(0);
         assert!(!tracks.audible());
         assert!(tracks.mix(0, 4800).unwrap().iter().all(|&s| s == 0));
     }
@@ -352,6 +473,7 @@ mod tests {
                 stop: None,
             };
             let mut sink = Sink {
+                peaks: tracks.peaks[i].clone(),
                 file,
                 gate: Arc::new(Mutex::new(gate)),
                 epoch: 0,
@@ -369,6 +491,7 @@ mod tests {
                 .unwrap();
             }
         }
+        tracks.finish_tracks(a.clip.frames.len());
         a.clip().audio = tracks;
         a.at = 30;
         unsafe {
@@ -386,7 +509,9 @@ mod tests {
             ("mic", [true, false]),
             ("off", [true, true]),
         ] {
-            a.clip().audio.exclude = exclude;
+            for (row, muted) in exclude.into_iter().enumerate() {
+                a.clip().audio.lanes.rows.entry(row).or_default().muted = muted;
+            }
             for i in 0..2 {
                 if !exclude[i] && exclude[1 - i] {
                     let mute = if i == 0 { RATE } else { RATE * 5 / 2 };
@@ -401,7 +526,7 @@ mod tests {
             }
             storage::save_named(&root, &a.clip, case, "trim", &Progress::default()).unwrap();
         }
-        a.clip().audio.exclude = [false, false];
+        a.clip().audio.lanes.rows.clear();
         a.clip().encoding.gif = true;
         storage::save_named(&root, &a.clip, "silent", "trim", &Progress::default()).unwrap();
     }
@@ -421,6 +546,7 @@ fn irregular_44100_packets_keep_a_continuous_48k_clock() {
             .unwrap(),
     );
     let mut sink = Sink {
+        peaks: Default::default(),
         file,
         gate: Default::default(),
         epoch: 0,

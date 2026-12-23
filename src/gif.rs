@@ -16,7 +16,26 @@ impl Codes {
         }
     }
 }
-fn compress(pixels: &[u32], table: &mut [u16]) -> Vec<u8> {
+fn color(p: u32) -> u32 {
+    ((p >> 16) & 224) | ((p >> 11) & 28) | ((p >> 6) & 3)
+}
+fn cursor_slot(p: u32) -> u32 {
+    match color(p) {
+        0 => 36,
+        255 if p != 0xffffff => 219,
+        n => n,
+    }
+}
+fn compress(pixels: &[u32], table: &mut [u16], ink: Option<[u32; 2]>) -> Vec<u8> {
+    let index_of = |p: u32| {
+        if let Some([fill, outline]) = ink {
+            let rgb = p & 0xffffff;
+            if rgb == fill || rgb == outline {
+                return cursor_slot(rgb);
+            }
+        }
+        color(p)
+    };
     let mut codes = Codes {
         bytes: Vec::new(),
         bits: 0,
@@ -26,10 +45,10 @@ fn compress(pixels: &[u32], table: &mut [u16]) -> Vec<u8> {
     let mut width = 9;
     codes.push(256, width);
     table.fill(0);
-    let color = |p: u32| ((p >> 16) & 224) | ((p >> 11) & 28) | ((p >> 6) & 3);
-    let mut prefix = color(pixels[0]);
+
+    let mut prefix = index_of(pixels[0]);
     for &p in &pixels[1..] {
-        let c = color(p);
+        let c = index_of(p);
         let index = ((prefix << 8) | c) as usize;
         if table[index] != 0 {
             prefix = table[index] as u32;
@@ -67,7 +86,15 @@ pub fn save(path: &std::path::Path, clip: &Clip, progress: &Progress) -> io::Res
     file.write_all(b"GIF89a")?;
     file.write_all(&size)?;
     file.write_all(&[247, 0, 0])?;
+    let style = cursor::Style::new(clip.scene.cursor);
+    let ink = clip.scene.visible.then_some([style.fill, style.outline]);
     for n in 0..256u32 {
+        if let Some(colors) = ink {
+            if let Some(pixel) = colors.into_iter().find(|p| cursor_slot(*p) == n) {
+                file.write_all(&pixel.to_be_bytes()[1..])?;
+                continue;
+            }
+        }
         file.write_all(&[
             ((n >> 5) * 255 / 7) as u8,
             (((n >> 2) & 7) * 255 / 7) as u8,
@@ -97,7 +124,7 @@ pub fn save(path: &std::path::Path, clip: &Clip, progress: &Progress) -> io::Res
         ])?;
         file.write_all(&size)?;
         file.write_all(&[0, 8])?;
-        for block in compress(&pixels, &mut table).chunks(255) {
+        for block in compress(&pixels, &mut table, ink).chunks(255) {
             file.write_all(&[block.len() as u8])?;
             file.write_all(block)?;
         }

@@ -68,7 +68,7 @@ fn isolated_take() {
                 a.sources[0].clone(),
                 start,
                 Preset::Hd30,
-                a.prefs.folder.clone(),
+                storage::Scratch::create(&root, Preset::Hd30).unwrap(),
                 true,
             ));
             let seconds = std::env::var("TAKE_SECONDS")
@@ -118,8 +118,8 @@ fn isolated_take() {
             std::thread::sleep(Duration::from_millis(120));
             assert!(a.advance_playback());
             a.playing = None;
-            assert!(matches!(&a.saving, FileJob::Idle));
-            assert!(!a.prefs.folder.read_dir().unwrap().filter_map(Result::ok).any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("mp4")));
+            assert!(matches!(a.export, FileJob::Idle));
+            assert!(a.clip.scratch.as_ref().unwrap().unsaved());
             a.action(0, 5212, 0, 0);
             a.action(0, 5212, 0, 0);
             let job = &mut a.export;

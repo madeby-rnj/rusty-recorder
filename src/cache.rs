@@ -1,14 +1,14 @@
 use super::*;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io;
-use std::os::windows::fs::{FileExt, OpenOptionsExt};
+use std::os::windows::fs::FileExt;
 const ROWS: usize = 8;
 
 fn bytes(p: &[u32]) -> &[u8] {
     unsafe { std::slice::from_raw_parts(p.as_ptr().cast(), p.len() * 4) }
 }
 
-fn read(file: &File, mut pos: u64, mut dst: &mut [u8]) -> io::Result<()> {
+pub fn read(file: &File, mut pos: u64, mut dst: &mut [u8]) -> io::Result<()> {
     while !dst.is_empty() {
         let n = file.seek_read(dst, pos)?;
         if n == 0 {
@@ -42,6 +42,28 @@ struct Files {
 }
 const ENTRY: usize = 24;
 impl Frames {
+    pub fn reopen(dir: &std::path::Path, preset: Preset) -> io::Result<Self> {
+        let index = File::open(dir.join("index"))?;
+        let data = File::open(dir.join("data"))?;
+        let step = preset.step();
+        let len = index.metadata()?.len() as usize / ENTRY / step * step;
+        let mut frames = Self {
+            files: Some(Arc::new(Files {
+                data,
+                index,
+                preset,
+            })),
+            len,
+        };
+        while frames.len > 0 {
+            match frames.pixels(frames.len - step, false) {
+                Ok(_) => return Ok(frames),
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => frames.len -= step,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::ErrorKind::UnexpectedEof.into())
+    }
     pub fn len(&self) -> usize {
         self.len
     }
@@ -116,8 +138,12 @@ pub struct Picture {
 }
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetDiskFreeSpaceExW(path: *const u16, free: *mut u64, total: usize, available: usize)
-        -> i32;
+    pub fn GetDiskFreeSpaceExW(
+        path: *const u16,
+        free: *mut u64,
+        total: usize,
+        available: usize,
+    ) -> i32;
 }
 pub struct Cache {
     frames: Frames,
@@ -133,11 +159,12 @@ pub struct Cache {
     width: usize,
 }
 impl Cache {
+    #[cfg(test)]
     pub fn new(folder: &std::path::Path, preset: Preset) -> io::Result<Self> {
-        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::fs::OpenOptionsExt;
         let id = storage::stamp();
         let open = |part: &str| {
-            OpenOptions::new()
+            std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create_new(true)
@@ -145,11 +172,29 @@ impl Cache {
                 .custom_flags(0x04000000)
                 .open(folder.join(format!(".capture-{id}-{part}.tmp")))
         };
-        let files = Arc::new(Files {
-            data: open("data")?,
-            index: open("index")?,
-            preset,
-        });
+        Self::from_files(
+            folder,
+            Files {
+                data: open("data")?,
+                index: open("index")?,
+                preset,
+            },
+        )
+    }
+    pub fn capture(folder: &storage::Scratch, preset: Preset) -> io::Result<Self> {
+        Self::from_files(
+            folder.as_ref(),
+            Files {
+                data: folder.part("data")?,
+                index: folder.part("index")?,
+                preset,
+            },
+        )
+    }
+    fn from_files(folder: &std::path::Path, files: Files) -> io::Result<Self> {
+        use std::os::windows::ffi::OsStrExt;
+        let preset = files.preset;
+        let files = Arc::new(files);
         Ok(Self {
             frames: Frames {
                 files: Some(files),

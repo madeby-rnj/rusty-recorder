@@ -5,3 +5,6 @@ MFShutdown
 MFCreateMediaType
 MFCreateMemoryBuffer
 MFCreateSample
+MFCreateFile
+
+MFCreateAttributes

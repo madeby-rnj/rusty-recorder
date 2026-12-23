@@ -32,19 +32,20 @@ struct Layout {
     height: i32,
 }
 impl Layout {
-    const CUTS: [i32; 8] = [0, 32, 84, 308, 362, 416, 538, 588];
+    const CUTS: [i32; 10] = [0, 32, 80, 266, 316, 366, 416, 466, 588, 638];
+    const WIDTH: i32 = Self::CUTS[Self::CUTS.len() - 1];
     fn new(work: Rect, dpi: u32) -> Self {
         let scale = (dpi.max(1) as f64 / 96.)
-            .min((work.2 - work.0) as f64 / 588.)
+            .min((work.2 - work.0) as f64 / Self::WIDTH as f64)
             .min((work.3 - work.1) as f64 / 52.);
         Self {
             work,
-            width: (588. * scale).round() as i32,
+            width: (Self::WIDTH as f64 * scale).round() as i32,
             height: (52. * scale).round() as i32,
         }
     }
     fn edge(self, i: usize) -> i32 {
-        (Self::CUTS[i] * self.width + 294) / 588
+        (Self::CUTS[i] * self.width + Self::WIDTH / 2) / Self::WIDTH
     }
     fn constrain(self, x: i32, y: i32) -> Rect {
         let x = x.clamp(self.work.0, self.work.2 - self.width);
@@ -62,10 +63,18 @@ impl Bar {
     pub(super) unsafe fn initial(h: Handle, previous: Option<Rect>) -> Option<Rect> {
         let mut r = Rect::default();
         GetWindowRect(h, &mut r);
+        if let Some(rect) = previous {
+            if MonitorFromRect(&rect, 0) != 0 {
+                return Some(rect);
+            }
+        }
         let work = work_area(previous.unwrap_or(r))?;
         let layout = Layout::new(work, GetDpiForWindow(h));
         let (x, y) = previous.map_or(
-            (work.2 - layout.width - 20, work.1 + layout.height * 5 / 4),
+            (
+                (work.0 + work.2 - layout.width) / 2,
+                work.3 - layout.height * 2,
+            ),
             |p| (p.0, p.1),
         );
         Some(layout.constrain(x, y))
@@ -130,6 +139,7 @@ impl Bar {
             self.anchor = None;
         }
         if msg.hwnd == self.root && msg.id == 0x8004 {
+            self.clear_popups();
             let mut p = [0; 2];
             let point = if self.anchor.is_some() && GetCursorPos(&mut p) != 0 {
                 Some(p)
@@ -145,6 +155,7 @@ impl Bar {
         let mut point = [msg.l as i16 as i32, (msg.l >> 16) as i16 as i32];
         match msg.id {
             0x201 => {
+                self.clear_popups();
                 let height = self.size.1.max(1) as f32;
                 SetCapture(self.grip);
                 if GetCapture() == self.grip {
@@ -169,10 +180,10 @@ impl Bar {
         }
         true
     }
-    pub(super) unsafe fn tip_rect(&self, control: Rect) -> Option<Rect> {
+    pub(super) unsafe fn tip_rect(&self, control: Rect, chars: i32) -> Option<Rect> {
         let work = work_area(control)?;
         let unit = GetDpiForWindow(self.root) as i32;
-        let w = (unit * 320 / 96).min(work.2 - work.0);
+        let w = (unit * (chars * 8 + 20).clamp(64, 320) / 96).min(work.2 - work.0);
         let h = (unit * 28 / 96).min(work.3 - work.1);
         let x = ((control.0 + control.2 - w) / 2).clamp(work.0, work.2 - w);
         let y = if control.3 + 5 + h <= work.3 {
@@ -189,15 +200,15 @@ mod tests {
     #[test]
     fn work_area_edges_and_scaled_grab() {
         for (work, dpi, width, height) in [
-            (Rect(0, 0, 1366, 728), 96, 588, 52),
-            (Rect(-1920, -80, 0, 960), 120, 735, 65),
-            (Rect(38, 0, 1536, 800), 144, 882, 78),
-            (Rect(-480, 0, -120, 600), 192, 360, 32),
+            (Rect(0, 0, 1366, 728), 96, 638, 52),
+            (Rect(-1920, -80, 0, 960), 120, 798, 65),
+            (Rect(38, 0, 1536, 800), 144, 957, 78),
+            (Rect(-480, 0, -120, 600), 192, 360, 29),
         ] {
             let layout = Layout::new(work, dpi);
             assert_eq!((layout.width, layout.height), (width, height));
-            assert_eq!((layout.edge(0), layout.edge(7)), (0, width));
-            for i in 0..7 {
+            assert_eq!((layout.edge(0), layout.edge(9)), (0, width));
+            for i in 0..9 {
                 assert!(layout.edge(i) < layout.edge(i + 1));
             }
             let anchor = (0.25, 0.5);
@@ -229,7 +240,7 @@ mod tests {
                 0,
             );
             assert_ne!(dummy, 0);
-            assert!(bar.create(dummy));
+            bar.create(dummy).unwrap();
             let handles = bar.controls();
             assert!(!handles.contains(&bar.grip));
             let source = Source::window(dummy, std::process::id(), "Test source".into());
@@ -242,6 +253,21 @@ mod tests {
                 assert_eq!(IsWindowVisible(bar.root), 0);
                 assert_eq!(IsWindowEnabled(bar.source) != 0, !active);
                 assert_ne!(IsWindowEnabled(bar.record), 0);
+                assert_eq!(IsWindowEnabled(bar.webcam) != 0, !active);
+                if active {
+                    bar.elapsed(0);
+                    assert_eq!(IsWindowEnabled(bar.webcam), 0);
+                    assert!(bar.sound.iter().all(|&button| IsWindowEnabled(button) != 0));
+                    bar.open_menu(bar.webcam, true, Some(&source));
+                    assert!(bar.menu.is_none() && bar.lens.scan.is_none());
+                    let shape = bar.lens.style.shape;
+                    bar.webcam_choice(Choice::Style(0));
+                    assert_eq!(bar.lens.style.shape, shape);
+                    assert!(bar.camera_title().contains("Locked"));
+                    assert_eq!(IsWindowEnabled(bar.source), 0);
+                }
+                assert_eq!(&handles[2..5], &[bar.sound[0], bar.sound[1], bar.webcam]);
+                assert!(!bar.lens.enabled());
                 let top = if active { area.1 + 110 } else { area.1 + 205 };
                 let left = if active { area.0 + 90 } else { area.0 + 190 };
                 bar.anchor = Some(anchor);
@@ -272,7 +298,7 @@ mod tests {
                 assert!(bar.anchor.is_none());
             }
             bar.close();
-            assert!(bar.create(dummy));
+            bar.create(dummy).unwrap();
             let mut reopened = Rect::default();
             GetWindowRect(bar.root, &mut reopened);
             assert!(reopened == r);

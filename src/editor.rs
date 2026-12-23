@@ -2,7 +2,7 @@ use super::*;
 impl App {
     pub fn zoom_action(&mut self, id: usize, x: i32, y: i32) {
         self.preview = None;
-        let count = self.clip.frames.len();
+        let count = self.clip.duration();
         if count == 0 {
             return;
         }
@@ -19,12 +19,23 @@ impl App {
                         .into();
                 return;
             }
-            let click = self
-                .clip
-                .clicks
-                .iter()
-                .min_by_key(|(t, _)| t.abs_diff(at))
-                .map(|e| e.1);
+            let lanes = &self.clip.audio.lanes;
+            let source = lanes.source_tick(at);
+            let click = if lanes.present(at) && lanes.primary(at).is_none_or(|p| p.visual.is_none())
+            {
+                self.clip
+                    .clicks
+                    .iter()
+                    .filter(|(t, _)| {
+                        lanes
+                            .primary(at)
+                            .is_none_or(|p| *t >= p.offset && *t < p.offset + (p.end - p.start))
+                    })
+                    .min_by_key(|(t, _)| t.abs_diff(source))
+                    .map(|e| e.1)
+            } else {
+                None
+            };
             let slow = self.prefs.slow;
             let k = self.clip().add(at, click, slow, true);
             let z = &mut self.clip().zooms[k];
@@ -39,20 +50,49 @@ impl App {
             }
             self.selected = k;
             let edge = (id - ZOOM_BASE) % 3;
-            if edge != 0 && self.drag == id {
+            if self.drag == id {
                 let lo = if k == 0 {
                     0
                 } else {
                     self.clip.zooms[k - 1].end()
                 };
                 let hi = self.clip.zooms.get(k + 1).map_or(count, |z| z.start);
-                let z = &mut self.clip().zooms[k];
+                let z = &self.clip.zooms[k];
                 let end = z.end();
-                if edge == 1 {
-                    z.start = frame.clamp(lo, end.saturating_sub(3).max(lo));
-                    z.len = end - z.start;
+                let len = z.len;
+                let (min, max) = match edge {
+                    0 => (lo, hi.saturating_sub(len)),
+                    1 => (lo, end.saturating_sub(3)),
+                    _ => (z.start + 3, hi),
+                };
+                if min > max {
+                    return;
+                }
+                let free = frame.clamp(min, max);
+                let value = if x == down {
+                    self.timeline.guide = None;
+                    free
                 } else {
-                    z.len = frame.clamp((z.start + 3).min(hi), hi) - z.start;
+                    self.magnet(
+                        Moving::Zoom(k),
+                        self.track().displaced(original, x - down),
+                        free,
+                        (min, max),
+                        1,
+                        if edge == 0 { len } else { 0 },
+                    )
+                };
+                let z = &mut self.clip().zooms[k];
+                match edge {
+                    0 => {
+                        z.start = value;
+                        return;
+                    }
+                    1 => {
+                        z.start = value;
+                        z.len = end - value;
+                    }
+                    _ => z.len = value - z.start,
                 }
             }
         }
@@ -66,10 +106,15 @@ impl App {
             }
             let Rect(l, t, r, b) = self.bounds;
             let (width, height) = self.clip.output();
-            let (u, v) = self.clip.destination().uv(
+            let point = (
                 (x - l) as f32 * width as f32 / (r - l) as f32,
                 (y - t) as f32 * height as f32 / (b - t) as f32,
             );
+            let Some((px, py)) = self.clip.effect_point(self.at, point, true) else {
+                self.status = "Choose a visible point inside the clip.".into();
+                return;
+            };
+            let (u, v) = self.clip.destination().uv(px, py);
             if !(0.0..=1.).contains(&u) || !(0.0..=1.).contains(&v) {
                 self.status = "Choose a point inside the recording.".into();
                 return;
@@ -95,7 +140,10 @@ impl App {
             34..=39 => z.factor = AMOUNTS[id - 34],
             _ => {}
         }
-        let mid = z.start + z.len / 2;
+        let mid = z
+            .anchor
+            .filter(|_| z.manual.is_none())
+            .map_or(z.start + z.len / 2, |a| a.tick);
         if id != 18 || self.at < current.start || self.at >= current.end() {
             self.at = mid.min(count - 1);
         }
@@ -107,7 +155,8 @@ impl App {
         }
     }
     pub unsafe fn storage_error(&mut self, h: Handle, error: String) {
-        self.tab = 3;
+        self.dialog.open = true;
+        SetFocus(h);
         self.section = 0;
         self.status = error.lines().next().unwrap_or("Storage error").into();
         MessageBoxW(
@@ -132,15 +181,20 @@ impl App {
         let mut p = self.prefs.clone();
         match id {
             5000 => {
-                self.tab = 3;
+                self.dialog.open = true;
+                SetFocus(h);
                 self.section = 0;
                 return;
             }
             5001..=5004 => {
+                self.dialog.naming = None;
+                self.dialog.binding = None;
                 self.section = id - 5001;
                 return;
             }
             5015 => {
+                self.dialog.naming = None;
+                self.dialog.binding = None;
                 self.section = 4;
                 return;
             }
@@ -149,10 +203,13 @@ impl App {
                 return;
             }
             5017 if updates::OFFICIAL.is_some() => p.automatic ^= true,
-            5018..=5020 => {
+            5018..=5020 | 5025..=5027 => {
                 self.updates.open(h, id);
                 return;
             }
+            5022 => p.studio.ducking.enabled ^= true,
+            5023 => p.studio.ducking.db = (p.studio.ducking.db - 3).max(3),
+            5024 => p.studio.ducking.db = (p.studio.ducking.db + 3).min(24),
             5021 => {
                 self.updates.notice = false;
                 if let Some(t) = &self.updates.available {
@@ -162,25 +219,11 @@ impl App {
                 }
             }
             5005 => {
-                if let Err(e) = storage::open_dir(h, &p.folder) {
-                    self.storage_error(h, e)
+                if let Err(e) = storage::open_dir(h, p.destination()) {
+                    self.status = e;
                 }
                 return;
             }
-            5006 => match storage::pick(h, &p.folder, "Choose recordings folder") {
-                Ok(Some(path)) => {
-                    if let Err(e) = storage::validate(&path) {
-                        self.storage_error(h, e);
-                        return;
-                    }
-                    p.folder = path;
-                }
-                Ok(None) => return,
-                Err(e) => {
-                    self.storage_error(h, e);
-                    return;
-                }
-            },
             5007 => p.preset = Preset::Full60,
             5008 => p.preset = Preset::Full30,
             5013 => p.preset = Preset::Hd30,
@@ -204,6 +247,10 @@ impl App {
             );
             return;
         }
+        if matches!(id, 5022..=5024) {
+            self.playing = None;
+            self.clip().audio.ducking = p.studio.ducking;
+        }
         if self.clip.frames.is_empty() {
             self.clip().set_preset(p.preset);
             self.preview = None;
@@ -212,8 +259,6 @@ impl App {
         self.status =
             if self.clip.preset != self.prefs.preset && matches!(id, 29 | 5007 | 5008 | 5013) {
                 "Quality changes on the next recording. Use Export to resize this take."
-            } else if id == 5006 {
-                "Folder changed for future recordings. Existing files are unchanged."
             } else {
                 "Settings saved on this PC."
             }

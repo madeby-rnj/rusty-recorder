@@ -47,13 +47,11 @@ impl Clip {
         self.encoding.fps(self)
     }
     pub fn end_tick(&self) -> usize {
-        self.trim
-            .1
-            .unwrap_or(self.frames.len())
-            .min(self.frames.len())
+        let end = self.duration();
+        self.trim.1.unwrap_or(end).min(end)
     }
     pub fn output_frames(&self) -> usize {
-        ((self.end_tick() - self.trim.0) * self.fps()).div_ceil(FPS)
+        ((self.end_tick().saturating_sub(self.trim.0)) * self.fps()).div_ceil(FPS)
     }
     pub fn output_tick(&self, i: usize) -> usize {
         self.sample_at(self.trim.0 + i * FPS / self.fps())

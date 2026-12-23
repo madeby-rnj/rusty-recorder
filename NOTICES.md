@@ -1,4 +1,4 @@
-# Rusty Recorder 0.7.13
+# Rusty Recorder 0.7.15
 
 Original Rust implementation and UI released under GNU AGPL version 3. See LICENSE.md. The installed Source.zip includes the Rust app, C# setup, build scripts, artwork and Rust-licenses. The GitHub icon identifies the source hosting service. No endorsement is implied. No warranty is provided.
 

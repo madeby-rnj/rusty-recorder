@@ -1,6 +1,15 @@
 use super::*;
-pub const VERSION: &str = "0.7.14";
+pub const VERSION: &str = "0.7.15";
 pub const OFFICIAL: Option<&str> = None;
+const SOURCE_REPOSITORY: &str = "madeby-rnj/rusty-recorder";
+pub const CHECKS_UNAVAILABLE: &str = "In-app update checks are unavailable.";
+pub fn repository_for(id: usize) -> Option<&'static str> {
+    match id {
+        5019 => Some(SOURCE_REPOSITORY),
+        5017 | 5018 | 5020 => OFFICIAL,
+        _ => None,
+    }
+}
 const OFFLINE: &str = "Check failed. Try again later.";
 type Reply = Result<String, &'static str>;
 fn base(repo: &str) -> String {
@@ -37,7 +46,7 @@ pub struct Updates {
 impl Updates {
     pub fn check(&mut self) {
         let Some(repo) = OFFICIAL else {
-            self.status = "Official repository not set.";
+            self.status = CHECKS_UNAVAILABLE;
             return;
         };
         if self.pending.is_some() {
@@ -83,7 +92,23 @@ impl Updates {
         }
     }
     pub unsafe fn open(&mut self, h: Handle, id: usize) {
-        let Some(repo) = OFFICIAL else { return };
+        let link = match id {
+            5025 => {
+                Some("https://apps.microsoft.com/detail/9N85VJVZVHQB?hl=en-us&gl=IN&ocid=pdpshare")
+            }
+            5026 => Some("https://rusty-recorder.vercel.app/"),
+            5027 => Some("https://github.com/madeby-rnj/rusty-recorder/releases"),
+            _ => None,
+        };
+        if let Some(url) = link {
+            if !storage::browse(h, url) {
+                self.status = "Could not open your browser.";
+            }
+            return;
+        }
+        let Some(repo) = repository_for(id) else {
+            return;
+        };
         let mut url = base(repo);
         match id {
             5018 => url.push_str("/releases"),
@@ -182,6 +207,16 @@ unsafe fn request(repo: &str) -> Reply {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn about_links_to_the_public_source() {
+        assert_eq!(
+            base(repository_for(5019).unwrap()),
+            "https://github.com/madeby-rnj/rusty-recorder"
+        );
+        for id in [5017, 5018, 5020] {
+            assert_eq!(repository_for(id), OFFICIAL);
+        }
+    }
     #[test]
     fn stable_only_and_offline() {
         let mut u = Updates::default();

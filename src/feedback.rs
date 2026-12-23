@@ -61,20 +61,23 @@ pub enum FileJob {
     Finished(SavedFile, Instant),
 }
 impl FileJob {
-    pub fn start(&mut self, dir: PathBuf, clip: Clip, base: &'static str) {
+    pub fn start(&mut self, dir: PathBuf, clip: Clip) {
         let (tx, rx) = mpsc::channel();
         let p = Pending::new(rx, clip.output_frames());
         let progress = p.progress.clone();
         *self = Self::Writing(p);
-        std::thread::spawn(move || {
-            let _ = tx.send(storage::save_named(
-                &dir,
-                &clip,
-                base,
-                &storage::stamp(),
-                &progress,
-            ));
-        });
+        if let Err(e) = std::thread::Builder::new().spawn(move || {
+            let result = storage::save_named(&dir, &clip, "Take", &storage::stamp(), &progress);
+            if result.is_ok() {
+                if let Some(folder) = &clip.scratch {
+                    folder.saved();
+                }
+            }
+            drop(clip);
+            let _ = tx.send(result);
+        }) {
+            *self = Self::Finished(Err(format!("Cannot start encoder. {e}")), Instant::now());
+        }
     }
     pub fn cancel(&self) {
         if let Self::Writing(p) = self {
@@ -116,24 +119,17 @@ impl FileJob {
             _ => false,
         }
     }
-    pub fn label(&self, name: &str) -> Option<String> {
+    pub fn label(&self) -> Option<String> {
         match self {
             Self::Idle => None,
             Self::Writing(p) if p.progress.cancelled() => Some("Cancelling...".into()),
-            Self::Writing(_) => Some(
-                if name == "Recording" {
-                    "Saving recording…"
-                } else {
-                    "Exporting…"
-                }
-                .into(),
-            ),
+            Self::Writing(_) => Some("Exporting…".into()),
             Self::Finished(Ok(path), _) => Some(format!(
-                "{name} saved   •   {}",
+                "Export saved   •   {}",
                 path.file_name().unwrap_or_default().to_string_lossy()
             )),
             Self::Finished(Err(e), _) => Some(format!(
-                "{name} failed   •   {}",
+                "Export failed   •   {}",
                 e.lines().next().unwrap_or("See details.")
             )),
         }

@@ -61,18 +61,84 @@ impl Area {
         )
     }
 }
-impl Clip {
-    pub fn source(&self) -> Area {
-        let (w, h) = self.preset.dims();
-        let [l, t, r, b] = self.framing.crop;
-        let x = w * l / 100;
-        let y = h * t / 100;
+
+#[derive(Clone, Copy, Default)]
+pub struct CropDraft {
+    pub margins: [usize; 4],
+    pub anchor: (i32, i32, [usize; 4]),
+}
+impl CropDraft {
+    pub fn area(m: [usize; 4], (w, h): (usize, usize)) -> Area {
+        let [l, t, r, b] = m;
+        let px = |n: usize, v: usize| (n * v + 5000) / 10000;
+        let (x, y) = (px(w, l), px(h, t));
         Area {
             x,
             y,
-            w: w - x - w * r / 100,
-            h: h - y - h * b / 100,
+            w: w - x - px(w, r),
+            h: h - y - px(h, b),
         }
+    }
+    fn set(&mut self, k: usize, value: i32) {
+        self.margins[k] = value.clamp(0, 9000 - self.margins[k ^ 2] as i32) as usize;
+    }
+    fn drag(&mut self, id: usize, x: i32, y: i32, Rect(l, t, r, b): Rect) {
+        let (ox, oy, m) = self.anchor;
+        let dx = (x - ox) * 10000 / (r - l).max(1);
+        let dy = (y - oy) * 10000 / (b - t).max(1);
+        self.margins = m;
+        if id == 5168 {
+            for (k, d) in [dx, dy].into_iter().enumerate() {
+                let n = d.clamp(-(m[k] as i32), m[k + 2] as i32);
+                self.margins[k] = (m[k] as i32 + n) as usize;
+                self.margins[k + 2] = (m[k + 2] as i32 - n) as usize;
+            }
+        } else {
+            let mask = [1, 2, 4, 8, 3, 6, 12, 9][id - 5160];
+            for (k, d) in [dx, dy, -dx, -dy].into_iter().enumerate() {
+                if mask & (1 << k) != 0 {
+                    self.set(k, m[k] as i32 + d);
+                }
+            }
+        }
+    }
+}
+impl App {
+    pub fn draft_action(&mut self, id: usize, x: i32, y: i32) -> bool {
+        let Some(d) = self.draft.as_mut() else {
+            return false;
+        };
+        match id {
+            5105 => d.margins = [0; 4],
+            5106..=5109 => d.set(id - 5106, (x - 92).clamp(0, 268) * 9000 / 268),
+            5160..=5168 => d.drag(id, x, y, self.bounds),
+            5151 | 5152 => {
+                let margins = d.margins;
+                if id == 5151 {
+                    let f = &mut self.clip().framing;
+                    if f.crop != margins {
+                        f.crop = margins;
+                        f.position = (0., 0.);
+                    }
+                }
+                self.draft = None;
+                self.preview = None;
+                self.status = if id == 5151 {
+                    "Crop applied."
+                } else {
+                    "Crop cancelled."
+                }
+                .into();
+            }
+            7 | 8 | 23 | 24 | 5303..=5304 | 5401 | 5403 | 5216 => return false,
+            _ => self.status = "Apply or cancel the crop first.".into(),
+        }
+        true
+    }
+}
+impl Clip {
+    pub fn source(&self) -> Area {
+        CropDraft::area(self.framing.crop, self.preset.dims())
     }
     pub fn output(&self) -> (usize, usize) {
         match self.framing.output {
@@ -124,6 +190,9 @@ impl Clip {
         )
     }
     pub fn camera(&self, i: usize) -> (f32, f32, f32) {
+        if let Some(camera) = self.click_camera(i) {
+            return camera;
+        }
         let (x, y, scale) = self.zoom_camera(i);
         let (dx, dy) = self.bounded_position(i, self.framing.position);
         let area = self.source();
@@ -133,38 +202,67 @@ impl Clip {
             scale,
         )
     }
-    pub fn compose(&self, src: Vec<u32>) -> Vec<u32> {
+    pub fn compose(&self, mut src: Vec<u32>, pointer: Option<cursor::Pointer>) -> Vec<u32> {
         let (width, height) = self.output();
         let (sw, sh) = self.preset.dims();
         let area = self.source();
         let Area { x, y, w, h } = self.destination();
         if (w, h) == (sw, sh) && (width, height) == (sw, sh) && area.w == sw && area.h == sh {
+            self.draw_cursor(&mut src, pointer);
             return src;
         }
         let mut out = vec![0; width * height];
+        for j in y..y + h {
+            let sy = area.y + (j - y) * area.h / h;
+            for i in x..x + w {
+                out[j * width + i] = src[sy * sw + area.x + (i - x) * area.w / w];
+            }
+        }
+        self.draw_cursor(&mut out, pointer);
+        self.paint_background(&mut out);
+        out
+    }
+    pub fn paint_background(&self, out: &mut [u32]) {
+        let (width, height) = self.output();
+        let (sw, sh) = self.preset.dims();
+        let Area { x, y, w, h } = self.destination();
+        let rounded = self.scene.pad != 0;
+        if !rounded && w == width && h == height {
+            return;
+        }
         for j in 0..height {
+            let b = ((j as i32 - height as i32 / 2).abs() - h as i32 / 2 + 8).max(0);
             let inside = (y..y + h).contains(&j);
-            let sy = area.y + j.saturating_sub(y) * area.h / h;
-            for i in 0..width {
-                let index = j * width + i;
-                let a = (i as i32 - width as i32 / 2).abs() - w as i32 / 2 + 8;
-                let b = (j as i32 - height as i32 / 2).abs() - h as i32 / 2 + 8;
-                if inside
-                    && (x..x + w).contains(&i)
-                    && (self.scene.pad == 0 || a.max(0).pow(2) + b.max(0).pow(2) <= 64)
-                {
-                    out[index] = src[sy * sw + area.x + (i - x) * area.w / w];
-                } else {
-                    let dist = ((a.max(0).pow(2) + b.max(0).pow(2)) as f32).sqrt() - 8.;
-                    out[index] = scene::mix(
-                        self.scene.bg[(j * sh / height) * sw + i * sw / width],
-                        0x000512,
-                        self.scene.shadow as f32 / 100. * (1. - dist / 26.).max(0.).powi(2),
-                    );
+            let spans = if !inside || (rounded && b > 8) {
+                [0..width, 0..0]
+            } else if rounded {
+                let radius = (w / 2).saturating_sub(8);
+                [0..width / 2 - radius, width / 2 + radius..width]
+            } else {
+                [0..x, x + w..width]
+            };
+            let row = &self.scene.bg[(j * sh / height) * sw..][..sw];
+            for span in spans {
+                for i in span {
+                    let a = ((i as i32 - width as i32 / 2).abs() - w as i32 / 2 + 8).max(0);
+                    let d2 = a * a + b * b;
+                    if inside && (x..x + w).contains(&i) && d2 <= 64 {
+                        continue;
+                    }
+                    let pixel = row[i * sw / width];
+                    out[j * width + i] = if d2 >= 34 * 34 {
+                        pixel
+                    } else {
+                        let dist = (d2 as f32).sqrt() - 8.;
+                        scene::mix(
+                            pixel,
+                            0x000512,
+                            self.scene.shadow as f32 / 100. * (1. - dist / 26.).max(0.).powi(2),
+                        )
+                    };
                 }
             }
         }
-        out
     }
 }
 impl App {

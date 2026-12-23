@@ -1,3 +1,7 @@
 LIBRARY mfreadwrite.dll
 EXPORTS
 MFCreateSinkWriterFromURL
+MFCreateSourceReaderFromByteStream
+
+MFCreateSourceReaderFromMediaSource
+MFCreateSourceReaderFromURL

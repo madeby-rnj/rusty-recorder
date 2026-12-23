@@ -47,11 +47,22 @@ extern "system" {
 }
 #[link(name = "dwmapi")]
 extern "system" {
-    fn DwmGetWindowAttribute(h: Handle, attr: u32, r: *mut Rect, n: u32) -> i32;
+    fn DwmGetWindowAttribute(h: Handle, attr: u32, r: P, n: u32) -> i32;
 }
 #[link(name = "user32")]
 extern "system" {
     fn ClientToScreen(h: Handle, p: *mut [i32; 2]) -> i32;
+}
+pub(super) unsafe fn uncloaked(hwnd: Handle) -> bool {
+    const DWMWA_CLOAKED: u32 = 14;
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_CLOAKED,
+        std::ptr::from_mut(&mut cloaked).cast(),
+        4,
+    ) >= 0
+        && cloaked == 0
 }
 fn ok(hr: i32) -> R<()> {
     if hr < 0 {
@@ -241,7 +252,12 @@ impl Capture {
         let (ox, oy) = if let Some(h) = target.window() {
             let mut rect = Rect::default();
             let mut point = [0; 2];
-            ok(DwmGetWindowAttribute(h, 9, &mut rect, 16))?;
+            ok(DwmGetWindowAttribute(
+                h,
+                9,
+                std::ptr::from_mut(&mut rect).cast(),
+                16,
+            ))?;
             if ClientToScreen(h, &mut point) == 0 || w > sz.0 || b > sz.1 {
                 return Err(-3);
             }

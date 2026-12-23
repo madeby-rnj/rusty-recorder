@@ -26,11 +26,10 @@ pub fn mix(a: u32, b: u32, t: f32) -> u32 {
     let m = |k: u32| ((((a >> k) & 255) * (256 - t) + ((b >> k) & 255) * t) >> 8) << k;
     m(0) | m(8) | m(16)
 }
-pub fn paper(id: usize, blur: f32, w: usize, h: usize) -> Vec<u32> {
-    if id >= 20 {
-        return vec![PALETTE[id - 20][1]; w * h];
+fn pattern(id: usize, w: usize, h: usize) -> Vec<(f32, f32)> {
+    if id >= 15 {
+        return Vec::new();
     }
-    let [a, b, c] = PALETTE[id];
     let n = id as f32;
     let mut pixels = Vec::with_capacity(w * h);
     for y in 0..h {
@@ -41,22 +40,45 @@ pub fn paper(id: usize, blur: f32, w: usize, h: usize) -> Vec<u32> {
                 (u * 4.8 + n * 1.7 + v * 1.1).sin() * 0.18 + (u * 2.8 - v * 2.2 + n).cos() * 0.16;
             let f = (v + wave) * 5.4 + u * 1.2 + n;
             let base = 0.46 + 0.28 * f.cos() + 0.17 * (u * 4. + v * 3. + n).sin();
-            let ridge = (1. - blur)
-                * (0.27 * (-(f.sin() * 6.).abs()).exp()
-                    + 0.13 * (f * 3.).cos()
-                    + 0.075 * (f * 6.).sin());
-            let t = base + ridge;
-            pixels.push(if t < 0.55 {
-                mix(a, b, t / 0.55)
-            } else {
-                mix(b, c, (t - 0.55) / 0.45)
-            });
+            let ridge = 0.27 * (-(f.sin() * 6.).abs()).exp()
+                + 0.13 * (f * 3.).cos()
+                + 0.075 * (f * 6.).sin();
+            pixels.push((base, ridge));
         }
     }
     pixels
 }
+fn colorize(id: usize, terms: &[(f32, f32)], pixels: &mut [u32]) {
+    let [a, b, c] = PALETTE[id % 20];
+    if terms.is_empty() {
+        pixels.fill(b);
+        return;
+    }
+    let ramp: [u32; 514] = std::array::from_fn(|i| {
+        if i < 257 {
+            mix(a, b, i as f32 / 256.)
+        } else {
+            mix(b, c, (i - 257) as f32 / 256.)
+        }
+    });
+    for (pixel, &(base, ridge)) in pixels.iter_mut().zip(terms) {
+        let t = base + ridge;
+        let index = if t < 0.55 {
+            (t / 0.55 * 256.).clamp(0., 256.) as usize
+        } else {
+            257 + ((t - 0.55) / 0.45 * 256.).clamp(0., 256.) as usize
+        };
+        *pixel = ramp[index];
+    }
+}
+pub fn paper(id: usize, w: usize, h: usize) -> Vec<u32> {
+    let mut pixels = vec![0; w * h];
+    colorize(id, &pattern(id, w, h), &mut pixels);
+    pixels
+}
 #[derive(Clone, PartialEq)]
 pub struct Scene {
+    pub image: Option<Arc<wallpaper::Image>>,
     pub id: usize,
     pub pad: usize,
     pub blur: usize,
@@ -68,11 +90,12 @@ pub struct Scene {
     pub pulse: bool,
     pub hide: bool,
     pub bg: Arc<Vec<u32>>,
+    sharp: Arc<Vec<u32>>,
 }
 impl Default for Scene {
     fn default() -> Self {
-        let (width, height) = Preset::default().dims();
-        Self {
+        let mut scene = Self {
+            image: None,
             id: 0,
             pad: 0,
             blur: 34,
@@ -83,41 +106,69 @@ impl Default for Scene {
             visible: true,
             pulse: true,
             hide: false,
-            bg: Arc::new(paper(0, 0.34, width, height)),
-        }
+            bg: Arc::default(),
+            sharp: Arc::default(),
+        };
+        scene.rebuild(Preset::default());
+        scene
     }
+}
+pub const BLUR_LEFT: i32 = 100;
+pub const BLUR_SPAN: i32 = 252;
+pub fn blur_value(x: i32) -> usize {
+    (((x - BLUR_LEFT).clamp(0, BLUR_SPAN) * 100 + BLUR_SPAN / 2) / BLUR_SPAN) as usize
+}
+pub fn blur_x(value: usize) -> i32 {
+    BLUR_LEFT + (value as i32 * BLUR_SPAN + 50) / 100
 }
 impl Scene {
     pub fn rebuild(&mut self, preset: Preset) {
         let (width, height) = preset.dims();
-        self.bg = Arc::new(paper(self.id, self.blur as f32 / 100., width, height));
+        self.sharp = match &self.image {
+            Some(img) => Arc::new(wallpaper::scaled(img, width, height)),
+            None => Arc::new(paper(self.id, width, height)),
+        };
+        self.bg = Arc::default();
+        self.repaint()
     }
-}
-pub fn pointer_pixel(style: usize, x: f32, y: f32) -> Option<u32> {
-    let inside = |a: f32, b: f32| match style % 4 {
-        2 => (a - 9.).powi(2) + (b - 9.).powi(2) < 73.,
-        3 => a >= 0. && b >= 0. && a + b * 0.5 < 18. && b + a * 0.5 < 18. && a.min(b) < 7.,
-        _ => {
-            a >= 0.
-                && b >= 0.
-                && ((a < 0.93 * b + 0.6 && b <= 14. && a <= 13. && b < 19. - a)
-                    || (b >= 11. && b <= 21. && (a - 0.43 * b).abs() < 2.3))
+    fn repaint(&mut self) {
+        if self.blur == 0 || (self.image.is_none() && self.id >= 15) {
+            self.bg = self.sharp.clone();
+            return;
         }
-    };
-    if !inside(x, y) {
-        return None;
+        if Arc::ptr_eq(&self.bg, &self.sharp) {
+            self.bg = Arc::default();
+        }
+        let pixels = Arc::make_mut(&mut self.bg);
+        pixels.resize(self.sharp.len(), 0);
+        wallpaper::blur(&self.sharp, self.blur, pixels);
     }
-    let edge =
-        !inside(x - 1.2, y) || !inside(x + 1.2, y) || !inside(x, y - 1.2) || !inside(x, y + 1.2);
-    Some(if edge {
-        if style == 0 {
-            0x0a0b10
+    pub fn set_blur(&mut self, blur: usize) -> bool {
+        if self.blur == blur {
+            return false;
+        }
+        self.blur = blur;
+        if self.image.is_none() && self.id >= 15 {
+            return false;
+        }
+        self.repaint();
+        true
+    }
+    pub fn settings(&self) -> Self {
+        Self {
+            bg: Arc::default(),
+            sharp: Arc::default(),
+            ..self.clone()
+        }
+    }
+    pub fn restore(&mut self, mut saved: Self, preset: Preset) {
+        if saved.id == self.id && saved.image == self.image {
+            self.set_blur(saved.blur);
+            saved.bg = self.bg.clone();
+            saved.sharp = self.sharp.clone();
         } else {
-            0xffffff
+            saved.rebuild(preset)
         }
-    } else {
-        [
-            0xffffff, 0x141416, 0xb8bdce, 0x151519, 0x158cff, 0xff6951, 0x208aff, 0x935cff,
-        ][style]
-    })
+        *self = saved;
+    }
 }

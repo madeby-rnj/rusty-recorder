@@ -1,0 +1,13 @@
+LIBRARY gdiplus.dll
+EXPORTS
+GdiplusStartup
+GdiplusShutdown
+GdipLoadImageFromFile
+GdipDisposeImage
+GdipGetImageWidth
+GdipGetImageHeight
+GdipCreateBitmapFromScan0
+GdipGetImageGraphicsContext
+GdipSetInterpolationMode
+GdipDrawImageRectI
+GdipDeleteGraphics
